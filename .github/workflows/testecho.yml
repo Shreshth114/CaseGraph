@@ -1,0 +1,107 @@
+# Run the existing CaseGraph regression suite only on trusted public main pushes.
+name: Pytest with TestEcho
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'branch' &&
+      !github.event.repository.private && !github.event.deleted && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the trusted push
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install project test dependencies
+        id: dependencies
+        shell: bash
+        run: |
+          if [[ -f requirements-dev.txt ]]; then
+            python -m pip install -r requirements-dev.txt
+          elif [[ -f requirements.txt ]]; then
+            python -m pip install -r requirements.txt
+          fi
+          if ! python -m pip show pytest >/dev/null 2>&1; then
+            python -m pip install pytest==9.2.0
+          fi
+
+      - name: Run pytest
+        id: tests
+        shell: bash
+        run: |
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$RUNNER_TEMP/testecho-started-at" || echo "::warning::Could not record the test start time."
+          python -m pytest tests --junitxml="$RUNNER_TEMP/testecho-junit.xml"
+
+      - name: Freeze and validate the pytest report
+        id: collect
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        continue-on-error: true
+        timeout-minutes: 4
+        shell: bash
+        env:
+          TESTECHO_REPOSITORY_ID: ${{ vars.TESTECHO_REPOSITORY_ID }}
+          TESTECHO_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TESTECHO_OMIT_MESSAGES: ${{ vars.TESTECHO_OMIT_MESSAGES }}
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/testecho-junit.xml" ]]; then
+            echo "::warning::No JUnit report was produced. Check the pytest step."
+            exit 2
+          fi
+          if [[ -z "$TESTECHO_REPOSITORY_ID" ]]; then
+            echo "::warning::Set TESTECHO_REPOSITORY_ID in GitHub Actions variables."
+            exit 2
+          fi
+          python -I -m venv "$RUNNER_TEMP/testecho-venv"
+          collector="$RUNNER_TEMP/testecho-venv/bin/python"
+          "$collector" -I -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r .github/testecho/requirements.lock
+          for file in requirements-dev.txt requirements.txt; do
+            if [[ -f "$file" ]]; then
+              export TESTECHO_DEPENDENCY_FILE="$file"
+              break
+            fi
+          done
+          options=(--output "$RUNNER_TEMP/testecho-payload.json")
+          if [[ "$TESTECHO_OMIT_MESSAGES" == "true" ]]; then
+            options+=(--omit-messages)
+          fi
+          "$collector" -I -m testecho collect \
+            --github-started-at "$(cat "$RUNNER_TEMP/testecho-started-at")" \
+            --report "$RUNNER_TEMP/testecho-junit.xml" \
+            "${options[@]}"
+          "$collector" -I -m testecho validate --input "$RUNNER_TEMP/testecho-payload.json"
+
+      - name: Deliver the frozen report
+        id: upload
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 6
+        shell: bash
+        env:
+          TESTECHO_API_URL: ${{ vars.TESTECHO_API_URL }}
+          TESTECHO_UPLOAD_TOKEN: ${{ secrets.TESTECHO_UPLOAD_TOKEN }}
+        run: |
+          if [[ "${GITHUB_ACTIONS:-false}" == "true" && "$TESTECHO_API_URL" != https://* ]]; then
+            echo "::warning::Set TESTECHO_API_URL to the public HTTPS origin of your TestEcho server."
+            exit 2
+          fi
+          "$RUNNER_TEMP/testecho-venv/bin/python" -I -m testecho upload --input "$RUNNER_TEMP/testecho-payload.json"
+
+      - name: Warn about reporting failures
+        if: ${{ !cancelled() && (steps.collect.outcome == 'failure' || steps.upload.outcome == 'failure') }}
+        continue-on-error: true
+        run: echo "::warning::TestEcho did not confirm delivery. Review the reporting steps. The pytest result is unchanged."
